@@ -108,28 +108,27 @@ npx hardhat run scripts/deploy.js --network sepolia
 cd backend
 npm install
 
-# Configure environment variables
-cp .env.example .env
-# Fill in SUPABASE_URL, SUPABASE_ANON_KEY, and deployed contract addresses
-
-# Start backend server
+# Optional: configure .env for Supabase / Sepolia (runs on local SQLite DBMS out of the box if omitted)
 npm start
-# API runs on http://localhost:3001
+# API Explorer runs on http://localhost:3001
 ```
 
-### 3. Frontend (`frontend/`)
+### 3. Frontend — Vite Studio App (`frontend-vite/`) [Recommended for Remix Studio & Demo]
+
+```bash
+cd frontend-vite
+npm install
+npm run dev
+# Open http://localhost:5173 (Remix Studio at /studio, Upload Studio at /upload)
+```
+
+### 4. Frontend — Next.js App (`frontend/`)
 
 ```bash
 cd frontend
 npm install
-
-# Configure environment variables
-cp .env.example .env
-# Set VITE_STEM_NFT_ADDRESS, VITE_STEM_LICENSING_ADDRESS, VITE_ROYALTY_SPLITTER_ADDRESS
-
-# Run Vite dev server
 npm run dev
-# Open http://localhost:5173
+# Open http://localhost:3000
 ```
 
 ---

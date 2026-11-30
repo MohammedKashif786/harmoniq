@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: harmoniq-backend
+    runtime: node
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: NODE_VERSION
+        value: "24"
+      - key: PORT
+        value: "3001"
+      - key: REQUIRE_AUTH
+        value: "false"
+      - key: DEMO_MODE
+        value: "true"

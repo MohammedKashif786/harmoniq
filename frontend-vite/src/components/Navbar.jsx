@@ -74,7 +74,7 @@ export default function Navbar() {
           <div className="flex items-center gap-3">
             {/* Direct Backend API Explorer link for evaluators */}
             <a
-              href="http://localhost:3001/"
+              href={import.meta.env.VITE_API_URL || 'http://localhost:3001/'}
               target="_blank"
               rel="noopener noreferrer"
               className="hidden lg:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-950/40 border border-indigo-800/40 text-indigo-300 hover:text-white hover:bg-indigo-900/40 text-xs font-mono font-semibold transition-all"
