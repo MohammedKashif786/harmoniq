@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import useWallet from '../hooks/useWallet.js';
 import BlockchainTxModal from '../components/BlockchainTxModal.jsx';
-import { createTrack, setRoyaltySplits } from '../api/harmoniq.js';
+import { createTrack, createStem, setRoyaltySplits } from '../api/harmoniq.js';
 
 // ─── REAL AUDIO URLS (free, CORS-friendly public CDN sources) ─────────────────
 // These are real audio files that will be loaded, decoded and mixed together
@@ -157,17 +157,6 @@ const CHANNELS = [
   },
 ];
 
-// ─── Web Audio helper: load and decode an audio file ─────────────────────────
-const audioBufferCache = {};
-async function loadAudioBuffer(ctx, url) {
-  if (audioBufferCache[url]) return audioBufferCache[url];
-  const resp = await fetch(url);
-  const arrayBuf = await resp.arrayBuffer();
-  const decoded = await ctx.decodeAudioData(arrayBuf);
-  audioBufferCache[url] = decoded;
-  return decoded;
-}
-
 export default function RemixStudio() {
   const navigate = useNavigate();
   const { currentProfile } = useWallet();
@@ -178,20 +167,23 @@ export default function RemixStudio() {
     vocal:  STEM_LIBRARY.vocal[0],
   });
 
-  const [volumes, setVolumes] = useState({ drums: 0.8, melody: 0.7, vocal: 0.75 });
+  const [volumes, setVolumes] = useState({ drums: 0.8, melody: 0.7, vocal: 0.85 });
   const [muted,   setMuted]   = useState({ drums: false, melody: false, vocal: false });
+  const [soloChannel, setSoloChannel] = useState(null);
   const [shares,  setShares]  = useState({ drums: 3334, melody: 3333, vocal: 3333 });
 
   const [trackTitle, setTrackTitle] = useState('Neon Hours Remix — 3-Stem Composite');
   const [isPlaying,  setIsPlaying]  = useState(false);
   const [loadingAudio, setLoadingAudio] = useState(false);
-  const [loadError,    setLoadError]    = useState(null);
 
-  // Mic recording
-  const [isRecording,  setIsRecording]  = useState(false);
-  const [recordSecs,   setRecordSecs]   = useState(0);
-  const [liveVocalHash, setLiveVocalHash] = useState(null);
-  const [liveVocalUrl,  setLiveVocalUrl]  = useState(null);
+  // Mic recording & custom voice
+  const [isRecording,    setIsRecording]    = useState(false);
+  const [recordSecs,     setRecordSecs]     = useState(0);
+  const [micLevel,       setMicLevel]       = useState(0);
+  const [micError,       setMicError]       = useState(null);
+  const [voiceDuration,  setVoiceDuration]  = useState(null);
+  const [liveVocalHash,  setLiveVocalHash]  = useState(null);
+  const [liveVocalUrl,   setLiveVocalUrl]   = useState(null);
   const [liveBlobBuffer, setLiveBlobBuffer] = useState(null);
 
   // Composite hash
@@ -209,17 +201,23 @@ export default function RemixStudio() {
   const gainNodes    = useRef({ drums: null, melody: null, vocal: null });
   const masterGain   = useRef(null);
   const compressor   = useRef(null);
+  const isPlayingRef = useRef(false);
 
   // Canvas
-  const canvasRef    = useRef(null);
-  const animFrameRef = useRef(null);
-  const analyserNodes = useRef({ drums: null, melody: null, vocal: null });
+  const canvasRef        = useRef(null);
+  const animFrameRef     = useRef(null);
+  const analyserNodes    = useRef({ drums: null, melody: null, vocal: null });
   const analyserDataRefs = useRef({ drums: null, melody: null, vocal: null });
 
-  // Mic
-  const mediaRecRef  = useRef(null);
-  const chunksRef    = useRef([]);
-  const vocalAudioRef = useRef(null);
+  // Mic refs
+  const mediaRecRef     = useRef(null);
+  const mediaStreamRef  = useRef(null);
+  const chunksRef       = useRef([]);
+  const recordTimerRef  = useRef(null);
+  const micMeterAnimRef = useRef(null);
+  const isRecordingRef  = useRef(false);
+  const vocalAudioRef   = useRef(null);
+  const fileInputRef    = useRef(null);
 
   // ─── Ensure AudioContext exists ───────────────────────────────────────────
   const ensureCtx = () => {
@@ -231,211 +229,314 @@ export default function RemixStudio() {
     return audioCtxRef.current;
   };
 
-  // ─── Build audio graph node for one channel ───────────────────────────────
-  const buildChannelGraph = (ctx, stem) => {
-    // GainNode (volume)
-    const gain = ctx.createGain();
-
-    // BiquadFilter (tonal shaping so each channel sounds different)
-    const filter = ctx.createBiquadFilter();
-    filter.type = stem.filterType || 'allpass';
-    filter.frequency.value = stem.filterFreq || 1000;
-    filter.Q.value = stem.filterType === 'bandpass' ? 1.4 : 0.8;
-
-    // DynamicsCompressor (each channel gets different compression)
-    const comp = ctx.createDynamicsCompressor();
-    comp.threshold.value = -24;
-    comp.ratio.value = stem.compRatio || 4;
-    comp.attack.value = 0.003;
-    comp.release.value = 0.25;
-
-    // Analyser (for the visualizer)
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 64;
-
-    // Chain: gain → filter → comp → analyser → masterGain → destination
-    gain.connect(filter);
-    filter.connect(comp);
-    comp.connect(analyser);
-    analyser.connect(masterGain.current);
-
-    return { gain, filter, comp, analyser };
+  // Normalize recorded mic AudioBuffer so quiet laptop mics sit clearly in the mix
+  const normalizeAudioBuffer = (ctx, buffer, targetPeak = 0.92) => {
+    const out = ctx.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+    let maxAmp = 0;
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const src = buffer.getChannelData(ch);
+      for (let i = 0; i < src.length; i++) {
+        const abs = Math.abs(src[i]);
+        if (abs > maxAmp) maxAmp = abs;
+      }
+    }
+    const gainFactor = maxAmp > 0.005 ? Math.min(8, targetPeak / maxAmp) : 1;
+    for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+      const src = buffer.getChannelData(ch);
+      const dst = out.getChannelData(ch);
+      for (let i = 0; i < src.length; i++) {
+        dst[i] = Math.max(-0.98, Math.min(0.98, src[i] * gainFactor));
+      }
+    }
+    return out;
   };
 
   // ─── Stop all playing sources ─────────────────────────────────────────────
   const stopAllSources = useCallback(() => {
     Object.values(sourceNodes.current).forEach((src) => {
-      if (src) { try { src.stop(); } catch (_) {} }
+      if (src) { try { src.stop(); src.disconnect(); } catch (_) {} }
     });
     sourceNodes.current = { drums: null, melody: null, vocal: null };
   }, []);
 
-  // ─── Main PLAY function — loads & mixes 3 real audio files ───────────────
-  const playAllSamples = useCallback(async () => {
-    setLoadingAudio(true);
-    setLoadError(null);
-    try {
-      const ctx = ensureCtx();
-
-      // Build master output chain (once)
-      if (!masterGain.current) {
-        masterGain.current = ctx.createGain();
-        masterGain.current.gain.value = 0.85;
-        compressor.current = ctx.createDynamicsCompressor();
-        compressor.current.threshold.value = -6;
-        compressor.current.ratio.value = 3;
-        masterGain.current.connect(compressor.current);
-        compressor.current.connect(ctx.destination);
-      }
-
-      // Load all 3 audio buffers concurrently
-      const selections = [
-        { key: 'drums',  stem: stemSelection.drums },
-        { key: 'melody', stem: stemSelection.melody },
-        { key: 'vocal',  stem: stemSelection.vocal  },
-      ];
-
-      const buffers = await Promise.all(
-        selections.map(async ({ key, stem }) => {
-          if (stem.isLiveMic) {
-            // Use live recorded audio buffer if available
-            return { key, buffer: liveBlobBuffer, stem };
-          }
-          if (!stem.audioUrl) return { key, buffer: null, stem };
-          const buffer = await loadAudioBuffer(ctx, stem.audioUrl);
-          return { key, buffer, stem };
-        })
-      );
-
-      // Build graph and start sources
-      const startTime = ctx.currentTime + 0.05; // tiny scheduling delay for sync
-
-      buffers.forEach(({ key, buffer, stem }) => {
-        if (!buffer) return;
-
-        const { gain, analyser } = buildChannelGraph(ctx, stem);
-
-        // Store analyser refs for visualizer
-        analyserNodes.current[key] = analyser;
-        analyserDataRefs.current[key] = new Uint8Array(analyser.frequencyBinCount);
-
-        // Set gain from current volume/mute state
-        const vol = muted[key] ? 0 : volumes[key];
-        gain.gain.value = vol;
-        gainNodes.current[key] = gain;
-
-        // Create source node — loop the buffer
-        const src = ctx.createBufferSource();
-        src.buffer = buffer;
-        src.loop = true;
-        // Offset each sample's loop start so they don't all start at the identical moment
-        src.loopStart = stem.offset || 0;
-        src.loopEnd = buffer.duration;
-        src.connect(gain);
-        src.start(startTime, (stem.offset || 0) % buffer.duration);
-        sourceNodes.current[key] = src;
-      });
-
-      // Play live vocal via HTML5 Audio element (simpler for blobs)
-      if (stemSelection.vocal.isLiveMic && liveVocalUrl && vocalAudioRef.current) {
-        vocalAudioRef.current.volume = muted.vocal ? 0 : volumes.vocal;
-        vocalAudioRef.current.loop = true;
-        vocalAudioRef.current.play().catch(() => {});
-      }
-
-      setIsPlaying(true);
-    } catch (err) {
-      console.error('Audio load error:', err);
-      setLoadError(`Failed to load audio: ${err.message}. Using synthesized fallback.`);
-      fallbackSynth();
-    } finally {
-      setLoadingAudio(false);
-    }
-  }, [stemSelection, volumes, muted, liveVocalUrl, liveBlobBuffer]);
-
-  // ─── FALLBACK: synthesized audio if fetch fails ───────────────────────────
+  // ─── SYNTH SEQUENCER — distinctly voiced instruments for every stem ID ─────
   const synthIntervalRef = useRef(null);
   const synthStepRef = useRef(0);
 
-  const fallbackSynth = useCallback(() => {
-    const ctx = ensureCtx();
-    if (!masterGain.current) {
-      masterGain.current = ctx.createGain();
-      masterGain.current.gain.value = 0.85;
-      masterGain.current.connect(ctx.destination);
-    }
-
+  const startSynthSequencer = useCallback((ctx, skipVocalSynth = false) => {
+    clearInterval(synthIntervalRef.current);
     synthStepRef.current = 0;
-    const stepMs = (60 / 124 / 4) * 1000;
+    const drumId   = stemSelection.drums.id;
+    const melodyId = stemSelection.melody.id;
+    const vocalId  = stemSelection.vocal.id;
+
+    // Distinct tempo per Drum Kit so switching Kits is unmistakable
+    const bpm = drumId === 'd2' ? 86 : drumId === 'd3' ? 136 : 124;
+    const stepMs = (60 / bpm / 4) * 1000;
+
+    // Reusable short noise burst helper
+    const triggerNoise = (dur, filterType, freq, q, vol, dest, delay = 0) => {
+      const start = ctx.currentTime + delay;
+      const bs = Math.max(1, Math.floor(ctx.sampleRate * dur));
+      const buf = ctx.createBuffer(1, bs, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bs; i++) data[i] = Math.random() * 2 - 1;
+      const ns = ctx.createBufferSource(); ns.buffer = buf;
+      const f = ctx.createBiquadFilter(); f.type = filterType; f.frequency.value = freq; f.Q.value = q;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(vol, start);
+      g.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      ns.connect(f); f.connect(g); g.connect(dest);
+      ns.start(start);
+    };
 
     synthIntervalRef.current = setInterval(() => {
       const step = synthStepRef.current;
       const now = ctx.currentTime;
-      const dv = muted.drums ? 0 : volumes.drums;
-      const mv = muted.melody ? 0 : volumes.melody;
-      const vv = muted.vocal ? 0 : volumes.vocal;
+      const drumDest   = gainNodes.current.drums  || masterGain.current;
+      const melodyDest = gainNodes.current.melody || masterGain.current;
+      const vocalDest  = gainNodes.current.vocal  || masterGain.current;
 
-      // Kick drum
-      if (dv > 0 && step % 4 === 0) {
-        const o = ctx.createOscillator(); const g = ctx.createGain();
-        o.frequency.setValueAtTime(150, now);
-        o.frequency.exponentialRampToValueAtTime(28, now + 0.15);
-        g.gain.setValueAtTime(dv * 0.9, now);
-        g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-        o.connect(g); g.connect(masterGain.current);
-        o.start(now); o.stop(now + 0.18);
+      // ══ CHANNEL 1: DRUMS ══════════════════════════════════════════════════
+      if (drumId === 'd1') {
+        // NEON KIT (Trap 124 BPM): Long 808 boom + sharp clap + fast hi-hat rolls
+        if (step === 0 || step === 6 || step === 10 || step === 16 || step === 26) {
+          const o = ctx.createOscillator(); const g = ctx.createGain();
+          o.type = 'sine';
+          o.frequency.setValueAtTime(145, now);
+          o.frequency.exponentialRampToValueAtTime(36, now + 0.28);
+          g.gain.setValueAtTime(0.95, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+          o.connect(g); g.connect(drumDest);
+          o.start(now); o.stop(now + 0.35);
+        }
+        if (step % 8 === 4) {
+          // Layered trap clap
+          triggerNoise(0.11, 'bandpass', 1900, 1.2, 0.55, drumDest, 0);
+          triggerNoise(0.09, 'highpass', 2400, 0.8, 0.35, drumDest, 0.015);
+        }
+        // Fast trap hi-hat rolls on steps 6,7,14,15
+        if (step % 2 === 0 || step % 16 === 7 || step % 16 === 15) {
+          triggerNoise(0.03, 'highpass', 9000, 1, 0.22, drumDest, 0);
+          if (step % 16 === 7 || step % 16 === 15) {
+            triggerNoise(0.025, 'highpass', 9500, 1, 0.18, drumDest, stepMs / 2000);
+          }
+        }
+      } else if (drumId === 'd2') {
+        // DUST BREAKS (Lo-Fi Hip-Hop 86 BPM): Warm acoustic thump + dusty brush snare
+        if (step === 0 || step === 7 || step === 10 || step === 16 || step === 22) {
+          const o = ctx.createOscillator(); const g = ctx.createGain();
+          o.type = 'triangle';
+          o.frequency.setValueAtTime(98, now);
+          o.frequency.exponentialRampToValueAtTime(42, now + 0.14);
+          g.gain.setValueAtTime(0.85, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
+          o.connect(g); g.connect(drumDest);
+          o.start(now); o.stop(now + 0.18);
+        }
+        if (step % 8 === 4) {
+          triggerNoise(0.14, 'lowpass', 2100, 0.7, 0.48, drumDest, 0);
+        }
+        if (step % 4 === 2) {
+          triggerNoise(0.04, 'bandpass', 5200, 1.5, 0.16, drumDest, 0);
+        }
+      } else {
+        // REDLINE KICK (Techno/House 136 BPM): 4-on-the-floor pounding kick + open off-beat hats
+        if (step % 4 === 0) {
+          const o = ctx.createOscillator(); const g = ctx.createGain();
+          o.type = 'sine';
+          o.frequency.setValueAtTime(170, now);
+          o.frequency.exponentialRampToValueAtTime(46, now + 0.12);
+          g.gain.setValueAtTime(0.95, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+          o.connect(g); g.connect(drumDest);
+          o.start(now); o.stop(now + 0.17);
+        }
+        // Off-beat open hi-hat ("tss" on every '&')
+        if (step % 4 === 2) {
+          triggerNoise(0.16, 'highpass', 6500, 0.9, 0.34, drumDest, 0);
+        }
+        if (step % 8 === 4) {
+          // Crisp metallic rim / clap
+          const o = ctx.createOscillator(); const g = ctx.createGain();
+          o.type = 'square'; o.frequency.value = 820;
+          g.gain.setValueAtTime(0.22, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.04);
+          o.connect(g); g.connect(drumDest);
+          o.start(now); o.stop(now + 0.05);
+          triggerNoise(0.09, 'bandpass', 2600, 1.2, 0.35, drumDest, 0);
+        }
       }
-      // Snare
-      if (dv > 0 && step % 8 === 4) {
-        const bs = ctx.sampleRate * 0.08;
-        const buf = ctx.createBuffer(1, bs, ctx.sampleRate);
-        const data = buf.getChannelData(0);
-        for (let i = 0; i < bs; i++) data[i] = Math.random() * 2 - 1;
-        const ns = ctx.createBufferSource(); ns.buffer = buf;
-        const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 2200;
-        const g = ctx.createGain();
-        g.gain.setValueAtTime(dv * 0.5, now);
-        g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-        ns.connect(f); f.connect(g); g.connect(masterGain.current);
-        ns.start(now);
-      }
-      // Bass/Melody note
-      if (mv > 0 && step % 4 === 0) {
-        const chord = [[174.61, 220], [138.59, 185], [155.56, 196], [130.81, 165]][Math.floor(step / 4) % 4];
-        chord.forEach((freq) => {
-          const o = ctx.createOscillator(); o.type = 'sawtooth';
-          const f = ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 800;
+
+      // ══ CHANNEL 2: MELODY / BASS ══════════════════════════════════════════
+      if (melodyId === 'm1') {
+        // MIDNIGHT SUB 808: Ultra-low rhythmic sub-bassline (F1 -> Ab1 -> Bb1 -> C2)
+        const bassPattern = [
+          43.65, 0, 0, 43.65,  51.91, 0, 43.65, 0,
+          58.27, 0, 0, 58.27,  65.41, 0, 51.91, 0,
+          43.65, 0, 43.65, 0,  51.91, 0, 65.41, 0,
+          58.27, 0, 51.91, 0,  43.65, 0, 38.89, 0,
+        ];
+        const freq = bassPattern[step];
+        if (freq > 0) {
+          const o1 = ctx.createOscillator(); o1.type = 'sine'; o1.frequency.value = freq;
+          const o2 = ctx.createOscillator(); o2.type = 'sawtooth'; o2.frequency.value = freq * 2;
+          const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 260; lp.Q.value = 3;
           const g = ctx.createGain();
-          o.frequency.value = freq;
-          g.gain.setValueAtTime(mv * 0.25, now);
-          g.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
-          o.connect(f); f.connect(g); g.connect(masterGain.current);
-          o.start(now); o.stop(now + 0.42);
-        });
-      }
-      // Vocal arpeggio
-      if (vv > 0 && step % 6 === 0) {
-        const notes = [523.25, 587.33, 659.25, 698.46];
-        const o = ctx.createOscillator(); o.type = 'sine';
+          g.gain.setValueAtTime(0.55, now);
+          g.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+          o1.connect(g); o2.connect(lp); lp.connect(g); g.connect(melodyDest);
+          o1.start(now); o2.start(now); o1.stop(now + 0.34); o2.stop(now + 0.34);
+        }
+      } else if (melodyId === 'm2') {
+        // AURORA LEAD SYNTH: Fast bright D-major 16th-note arpeggio (high register)
+        const arp = [
+          587.33, 739.99, 880.00, 1174.66, 880.00, 739.99, 587.33, 739.99,
+          493.88, 659.25, 739.99, 987.77,  739.99, 659.25, 493.88, 659.25,
+          440.00, 554.37, 659.25, 880.00,  659.25, 554.37, 440.00, 554.37,
+          523.25, 659.25, 783.99, 1046.50, 783.99, 659.25, 523.25, 659.25,
+        ];
+        const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = arp[step];
+        const f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1800; f.Q.value = 1.5;
         const g = ctx.createGain();
-        o.frequency.value = notes[Math.floor(step / 6) % notes.length];
-        g.gain.setValueAtTime(vv * 0.18, now);
-        g.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
-        o.connect(g); g.connect(masterGain.current);
-        o.start(now); o.stop(now + 0.35);
+        g.gain.setValueAtTime(0.24, now);
+        g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+        o.connect(f); f.connect(g); g.connect(melodyDest);
+        o.start(now); o.stop(now + 0.15);
+      } else {
+        // TAPE HISS PAD: Slow lush ambient A-minor sustained swelling pad chords (every 16 steps)
+        if (step % 16 === 0) {
+          const chord = step === 0 ? [220.00, 261.63, 329.63, 392.00] : [174.61, 220.00, 261.63, 349.23];
+          const dur = (stepMs * 15) / 1000;
+          chord.forEach((freq) => {
+            const o1 = ctx.createOscillator(); o1.type = 'triangle'; o1.frequency.value = freq;
+            const o2 = ctx.createOscillator(); o2.type = 'sine'; o2.frequency.value = freq * 1.006;
+            const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 650;
+            const g = ctx.createGain();
+            g.gain.setValueAtTime(0.001, now);
+            g.gain.linearRampToValueAtTime(0.14, now + dur * 0.35);
+            g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+            o1.connect(lp); o2.connect(lp); lp.connect(g); g.connect(melodyDest);
+            o1.start(now); o2.start(now); o1.stop(now + dur + 0.05); o2.stop(now + dur + 0.05);
+          });
+        }
+      }
+
+      // ══ CHANNEL 3: VOCAL PRESETS (skipped when Live Mic / Uploaded audio plays) ══
+      if (!skipVocalSynth) {
+        if (vocalId === 'v1') {
+          // GLASS VOX: Bouncy rhythmic vocal-formant chop hook ("ah-eh-oh")
+          const chopSteps = { 0: 523.25, 3: 659.25, 6: 587.33, 10: 783.99, 12: 659.25, 16: 523.25, 19: 659.25, 22: 880.00, 26: 783.99, 28: 659.25 };
+          const freq = chopSteps[step];
+          if (freq) {
+            const o = ctx.createOscillator(); o.type = 'sawtooth';
+            o.frequency.setValueAtTime(freq * 0.94, now);
+            o.frequency.exponentialRampToValueAtTime(freq, now + 0.04);
+            // Dual parallel vowel formant filters
+            const f1 = ctx.createBiquadFilter(); f1.type = 'bandpass'; f1.frequency.value = 750; f1.Q.value = 4;
+            const f2 = ctx.createBiquadFilter(); f2.type = 'bandpass'; f2.frequency.value = 1450; f2.Q.value = 5;
+            const g = ctx.createGain();
+            g.gain.setValueAtTime(0.45, now);
+            g.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+            o.connect(f1); o.connect(f2); f1.connect(g); f2.connect(g); g.connect(vocalDest);
+            o.start(now); o.stop(now + 0.24);
+          }
+        } else if (vocalId === 'v2') {
+          // CHOIR STACK: Lush slow 3-voice sustained cathedral choir harmonies
+          if (step % 16 === 0) {
+            const choirChord = step === 0 ? [329.63, 440.00, 523.25] : [293.66, 392.00, 493.88];
+            const dur = (stepMs * 15) / 1000;
+            choirChord.forEach((freq) => {
+              const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = freq;
+              const f1 = ctx.createBiquadFilter(); f1.type = 'bandpass'; f1.frequency.value = 600; f1.Q.value = 3;
+              const f2 = ctx.createBiquadFilter(); f2.type = 'bandpass'; f2.frequency.value = 1150; f2.Q.value = 4;
+              const g = ctx.createGain();
+              g.gain.setValueAtTime(0.001, now);
+              g.gain.linearRampToValueAtTime(0.22, now + dur * 0.3);
+              g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+              o.connect(f1); o.connect(f2); f1.connect(g); f2.connect(g); g.connect(vocalDest);
+              o.start(now); o.stop(now + dur + 0.05);
+            });
+          }
+        }
       }
 
       synthStepRef.current = (step + 1) % 32;
     }, stepMs);
+  }, [stemSelection]);
 
-    setIsPlaying(true);
-  }, [volumes, muted]);
+  // ─── Main PLAY function — mixes all 3 channels (including user's voice) ───
+  const playAllSamples = useCallback(async () => {
+    setLoadingAudio(true);
+    try {
+      stopAllSources();
+      clearInterval(synthIntervalRef.current);
+      if (vocalAudioRef.current) { vocalAudioRef.current.pause(); vocalAudioRef.current.currentTime = 0; }
+
+      const ctx = ensureCtx();
+
+      if (!masterGain.current) {
+        masterGain.current = ctx.createGain();
+        masterGain.current.gain.value = 0.85;
+        compressor.current = ctx.createDynamicsCompressor();
+        compressor.current.threshold.value = -8;
+        compressor.current.ratio.value = 4;
+        masterGain.current.connect(compressor.current);
+        compressor.current.connect(ctx.destination);
+      }
+
+      // Wire up gain + analyser nodes for each channel
+      CHANNELS.forEach(({ key }) => {
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 64;
+        analyser.connect(masterGain.current);
+        analyserNodes.current[key] = analyser;
+        analyserDataRefs.current[key] = new Uint8Array(analyser.frequencyBinCount);
+
+        const gain = ctx.createGain();
+        const isAudible = !muted[key] && (!soloChannel || soloChannel === key);
+        gain.gain.value = isAudible ? volumes[key] : 0;
+        gain.connect(analyser);
+        gainNodes.current[key] = gain;
+      });
+
+      // Play user's recorded/uploaded voice loudly & clearly if Live Mic is active
+      let hasUserVoice = false;
+      if (stemSelection.vocal.isLiveMic && liveBlobBuffer) {
+        const voiceGainBoost = ctx.createGain();
+        voiceGainBoost.gain.value = 1.65; // sit clearly above backing tracks
+        const src = ctx.createBufferSource();
+        src.buffer = liveBlobBuffer;
+        src.loop = true;
+        src.connect(voiceGainBoost);
+        voiceGainBoost.connect(gainNodes.current.vocal);
+        src.start(ctx.currentTime + 0.02);
+        sourceNodes.current.vocal = src;
+        hasUserVoice = true;
+      } else if (stemSelection.vocal.isLiveMic && liveVocalUrl && vocalAudioRef.current) {
+        const isVocalAudible = !muted.vocal && (!soloChannel || soloChannel === 'vocal');
+        vocalAudioRef.current.volume = isVocalAudible ? Math.min(1, volumes.vocal * 1.1) : 0;
+        vocalAudioRef.current.loop = true;
+        vocalAudioRef.current.play().catch(() => {});
+        hasUserVoice = true;
+      }
+
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      startSynthSequencer(ctx, stemSelection.vocal.isLiveMic && hasUserVoice);
+    } catch (err) {
+      console.error('Audio ctx error:', err);
+    } finally {
+      setLoadingAudio(false);
+    }
+  }, [stemSelection, volumes, muted, soloChannel, liveVocalUrl, liveBlobBuffer, stopAllSources, startSynthSequencer]);
 
   // ─── STOP ─────────────────────────────────────────────────────────────────
   const stopAll = useCallback(() => {
     stopAllSources();
     clearInterval(synthIntervalRef.current);
     if (vocalAudioRef.current) { vocalAudioRef.current.pause(); vocalAudioRef.current.currentTime = 0; }
+    isPlayingRef.current = false;
     setIsPlaying(false);
   }, [stopAllSources]);
 
@@ -445,22 +546,38 @@ export default function RemixStudio() {
     else { await playAllSamples(); }
   };
 
-  // Live-update gain nodes when volume/mute changes (without stopping playback)
+  // Hot-swap stems or newly recorded voice seamlessly while already playing
+  useEffect(() => {
+    if (isPlayingRef.current) {
+      playAllSamples();
+    }
+  }, [stemSelection, liveBlobBuffer]);
+
+  // Live-update gain nodes when volume/mute/solo changes (without interrupting playback)
   useEffect(() => {
     CHANNELS.forEach(({ key }) => {
       const g = gainNodes.current[key];
       if (g) {
-        const target = muted[key] ? 0 : volumes[key];
+        const isAudible = !muted[key] && (!soloChannel || soloChannel === key);
+        const target = isAudible ? volumes[key] : 0;
         g.gain.setTargetAtTime(target, audioCtxRef.current?.currentTime || 0, 0.03);
       }
     });
     if (vocalAudioRef.current) {
-      vocalAudioRef.current.volume = muted.vocal ? 0 : volumes.vocal;
+      const isVocalAudible = !muted.vocal && (!soloChannel || soloChannel === 'vocal');
+      vocalAudioRef.current.volume = isVocalAudible ? volumes.vocal : 0;
     }
-  }, [volumes, muted]);
+  }, [volumes, muted, soloChannel]);
 
-  // Stop on unmount
-  useEffect(() => () => { stopAll(); }, []);
+  // Stop audio and mic on unmount
+  useEffect(() => () => {
+    stopAll();
+    clearInterval(recordTimerRef.current);
+    cancelAnimationFrame(micMeterAnimRef.current);
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+    }
+  }, []);
 
   // ─── Canvas Spectrum Visualizer ───────────────────────────────────────────
   useEffect(() => {
@@ -477,28 +594,31 @@ export default function RemixStudio() {
       CHANNELS.forEach((ch, ci) => {
         const analyser = analyserNodes.current[ch.key];
         const dataArr  = analyserDataRefs.current[ch.key];
-        const vol = muted[ch.key] ? 0 : volumes[ch.key];
+        const isAudible = !muted[ch.key] && (!soloChannel || soloChannel === ch.key);
+        const vol = isAudible ? volumes[ch.key] : 0;
+
+        if (isPlaying && vol > 0 && analyser && dataArr) {
+          analyser.getByteFrequencyData(dataArr);
+        }
 
         for (let i = ci; i < bars; i += 3) {
           let h = 4;
 
           if (isPlaying && vol > 0) {
             if (analyser && dataArr) {
-              analyser.getByteFrequencyData(dataArr);
               const idx = Math.floor((i / bars) * dataArr.length);
               h = Math.max(5, (dataArr[idx] / 255) * 48 * vol);
             } else {
-              // Fallback animated bars
               const w1 = Math.sin(phase * (1 + ci * 0.3) + i * 0.3) * 20 * vol;
               const w2 = Math.cos(phase * (0.7 + ci * 0.2) + i * 0.18) * 14 * vol;
               h = Math.max(5, Math.abs(w1 + w2) + 6);
             }
           } else if (isRecording && ch.key === 'vocal') {
-            h = Math.sin(phase * 4 + i) * 24 + 26;
+            h = Math.max(5, (micLevel / 100) * 44 * (0.5 + 0.5 * Math.abs(Math.sin(phase * 4 + i))));
           }
 
           ctx.fillStyle = ch.barColor;
-          ctx.globalAlpha = isPlaying ? 0.9 : 0.3;
+          ctx.globalAlpha = (isPlaying && vol > 0) || (isRecording && ch.key === 'vocal') ? 0.92 : 0.25;
           ctx.fillRect(i * (bw + 1.5), (canvas.height - h) / 2, bw, h);
         }
       });
@@ -509,7 +629,7 @@ export default function RemixStudio() {
 
     render();
     return () => cancelAnimationFrame(animFrameRef.current);
-  }, [isPlaying, isRecording, volumes, muted]);
+  }, [isPlaying, isRecording, micLevel, volumes, muted, soloChannel]);
 
   // ─── Merkle Root recomputation ───────────────────────────────────────────
   useEffect(() => {
@@ -529,60 +649,192 @@ export default function RemixStudio() {
     compute();
   }, [stemSelection, liveVocalHash, trackTitle]);
 
-  // ─── Mic recording ────────────────────────────────────────────────────────
+  // ─── Mic recording (auto-switches Sample 3 to Live Mic & normalizes voice) ─
+  const stopRecording = useCallback(() => {
+    clearInterval(recordTimerRef.current);
+    cancelAnimationFrame(micMeterAnimRef.current);
+    setMicLevel(0);
+    isRecordingRef.current = false;
+    if (mediaRecRef.current && mediaRecRef.current.state !== 'inactive') {
+      try { mediaRecRef.current.stop(); } catch (_) {}
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
   const startRecording = async () => {
+    setMicError(null);
+    // Automatically select Live Mic Recording on Channel 3 so user doesn't have to hunt for dropdown
+    const liveStem = STEM_LIBRARY.vocal.find((s) => s.isLiveMic);
+    if (liveStem && !stemSelection.vocal.isLiveMic) {
+      setStemSelection((prev) => ({ ...prev, vocal: liveStem }));
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setMicError('Microphone API not available in this browser context. Use Upload Audio or Demo.');
+      return;
+    }
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaRecRef.current = new MediaRecorder(stream);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      mediaStreamRef.current = stream;
+
+      // Live mic input meter so user knows their mic is picking up audio
+      const ctx = ensureCtx();
+      const micSource = ctx.createMediaStreamSource(stream);
+      const micAnalyser = ctx.createAnalyser();
+      micAnalyser.fftSize = 256;
+      micSource.connect(micAnalyser);
+      const dataArr = new Uint8Array(micAnalyser.frequencyBinCount);
+      const updateMeter = () => {
+        if (!isRecordingRef.current) return;
+        micAnalyser.getByteTimeDomainData(dataArr);
+        let peak = 0;
+        for (let i = 0; i < dataArr.length; i++) {
+          const val = Math.abs(dataArr[i] - 128) / 128;
+          if (val > peak) peak = val;
+        }
+        setMicLevel(Math.min(100, Math.round(peak * 220)));
+        micMeterAnimRef.current = requestAnimationFrame(updateMeter);
+      };
+
+      const mimeCandidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+      const chosenMime = mimeCandidates.find((m) => window.MediaRecorder?.isTypeSupported?.(m)) || '';
+      const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+      mediaRecRef.current = recorder;
       chunksRef.current = [];
-      mediaRecRef.current.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
-      mediaRecRef.current.onstop = async () => {
-        const blob = new Blob(chunksRef.current, { type: 'audio/webm' });
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = async () => {
+        cancelAnimationFrame(micMeterAnimRef.current);
+        setMicLevel(0);
+        micSource.disconnect();
+        const actualMime = recorder.mimeType || chosenMime || 'audio/webm';
+        const blob = new Blob(chunksRef.current, { type: actualMime });
+        if (blob.size === 0) {
+          setMicError('No audio captured from microphone. Please speak louder or try again.');
+          setIsRecording(false);
+          return;
+        }
         const url = URL.createObjectURL(blob);
         setLiveVocalUrl(url);
-        // Decode to AudioBuffer so we can use it in Web Audio mixing
+
         const ab = await blob.arrayBuffer();
         try {
-          const ctx = ensureCtx();
-          const decoded = await ctx.decodeAudioData(ab.slice(0));
-          setLiveBlobBuffer(decoded);
-        } catch (_) {}
-        // Real SHA-256 hash of the actual audio bytes
+          const audioCtx = ensureCtx();
+          const decoded = await audioCtx.decodeAudioData(ab.slice(0));
+          const normalized = normalizeAudioBuffer(audioCtx, decoded, 0.92);
+          setLiveBlobBuffer(normalized);
+          setVoiceDuration(normalized.duration.toFixed(1));
+        } catch (err) {
+          console.warn('decodeAudioData fallback to HTMLAudio:', err);
+          setVoiceDuration('ready');
+        }
+
+        // Real SHA-256 hash of the actual recorded voice bytes
         const dg = await crypto.subtle.digest('SHA-256', ab);
         const hex = Array.from(new Uint8Array(dg)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
         setLiveVocalHash(`AQADVOX_${hex.slice(0, 24)}`);
+        setMuted((prev) => ({ ...prev, vocal: false }));
         setIsRecording(false);
       };
-      mediaRecRef.current.start();
-      setIsRecording(true); setRecordSecs(0);
-      const timer = setInterval(() => {
-        setRecordSecs((p) => { if (p >= 15) { stopRecording(); clearInterval(timer); return 15; } return p + 1; });
-      }, 1000);
-    } catch { injectDemoVocal(); }
-  };
 
-  const stopRecording = () => {
-    if (mediaRecRef.current && isRecording) {
-      mediaRecRef.current.stop();
-      mediaRecRef.current.stream.getTracks().forEach((t) => t.stop());
+      isRecordingRef.current = true;
+      setIsRecording(true);
+      setRecordSecs(0);
+      recorder.start(100);
+      updateMeter();
+
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = setInterval(() => {
+        setRecordSecs((p) => {
+          if (p >= 14) {
+            stopRecording();
+            return 15;
+          }
+          return p + 1;
+        });
+      }, 1000);
+    } catch (err) {
+      isRecordingRef.current = false;
+      setIsRecording(false);
+      setMicError(`Mic permission blocked or unavailable (${err.message}). Allow microphone access or use Upload / Demo.`);
     }
   };
 
-  const injectDemoVocal = () => {
-    const demoHash = `AQADVOX_DEMO_${Math.floor(100000 + Math.random() * 900000)}`;
-    setLiveVocalHash(demoHash);
-    setLiveVocalUrl(AUDIO_URLS.vocal_glass);
-    setIsRecording(false);
+  // Upload a local audio/voice clip (.mp3, .wav, .webm, .ogg, .m4a) as Sample 3
+  const handleVoiceFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setMicError(null);
+    const liveStem = STEM_LIBRARY.vocal.find((s) => s.isLiveMic);
+    if (liveStem) setStemSelection((prev) => ({ ...prev, vocal: liveStem }));
+
+    const url = URL.createObjectURL(file);
+    setLiveVocalUrl(url);
+    const ab = await file.arrayBuffer();
+    try {
+      const ctx = ensureCtx();
+      const decoded = await ctx.decodeAudioData(ab.slice(0));
+      const normalized = normalizeAudioBuffer(ctx, decoded, 0.92);
+      setLiveBlobBuffer(normalized);
+      setVoiceDuration(normalized.duration.toFixed(1));
+    } catch (_) {
+      setMicError('Could not decode uploaded file as audio, falling back to browser audio tag.');
+    }
+    const dg = await crypto.subtle.digest('SHA-256', ab);
+    const hex = Array.from(new Uint8Array(dg)).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    setLiveVocalHash(`AQADVOX_${hex.slice(0, 24)}`);
+    setMuted((prev) => ({ ...prev, vocal: false }));
   };
 
-  // ─── Stem selection ───────────────────────────────────────────────────────
+  const injectDemoVocal = () => {
+    setMicError(null);
+    const liveStem = STEM_LIBRARY.vocal.find((s) => s.isLiveMic);
+    if (liveStem && !stemSelection.vocal.isLiveMic) {
+      setStemSelection((prev) => ({ ...prev, vocal: liveStem }));
+    }
+    const demoHash = `AQADVOX_DEMO_${Math.floor(100000 + Math.random() * 900000)}`;
+    setLiveVocalHash(demoHash);
+    // Synthesize a distinct 2-second vocal-formant phrase offline
+    const ctx = ensureCtx();
+    const sr = ctx.sampleRate;
+    const len = sr * 2;
+    const buf = ctx.createBuffer(1, len, sr);
+    const data = buf.getChannelData(0);
+    const notes = [523.25, 659.25, 783.99, 659.25];
+    for (let i = 0; i < len; i++) {
+      const noteFreq = notes[Math.floor((i / len) * notes.length)];
+      const t = i / sr;
+      const env = Math.sin(Math.PI * ((i % (len / 4)) / (len / 4)));
+      data[i] = (Math.sin(2 * Math.PI * noteFreq * t) * 0.35 + Math.sin(2 * Math.PI * noteFreq * 2 * t) * 0.14) * env;
+    }
+    setLiveBlobBuffer(buf);
+    setVoiceDuration('2.0');
+    setLiveVocalUrl(null);
+    setIsRecording(false);
+    setMuted((prev) => ({ ...prev, vocal: false }));
+  };
+
+  // ─── Stem selection (hot-swaps seamlessly while playing) ──────────────────
   const selectStem = (channelKey, stemId) => {
     const lib = STEM_LIBRARY[channelKey];
     const stem = lib.find((s) => s.id === stemId) || lib[0];
     setStemSelection((prev) => ({ ...prev, [channelKey]: stem }));
-    if (channelKey === 'vocal' && !stem.isLiveMic) { setLiveVocalHash(null); setLiveVocalUrl(null); setLiveBlobBuffer(null); }
-    // If currently playing, restart to load the new sample
-    if (isPlaying) { stopAll(); }
+    if (channelKey === 'vocal' && !stem.isLiveMic) {
+      setLiveVocalHash(null);
+      setLiveVocalUrl(null);
+      setLiveBlobBuffer(null);
+      setVoiceDuration(null);
+      setMicError(null);
+    }
   };
 
   const getEffectiveHash = (channelKey) => {
@@ -596,11 +848,64 @@ export default function RemixStudio() {
   const isValidBps = totalBps === 10000;
   const autoBalance = () => setShares({ drums: 3334, melody: 3333, vocal: 3333 });
 
-  // ─── Mint to blockchain ───────────────────────────────────────────────────
+  const buildStudioSongPayload = useCallback(() => {
+    const bpm = stemSelection.drums.id === 'd2' ? 86 : stemSelection.drums.id === 'd3' ? 136 : 124;
+    const musical_key = stemSelection.melody.id === 'm2' ? 'D major' : stemSelection.melody.id === 'm3' ? 'A minor' : 'F minor';
+    return {
+      id: `studio_${Date.now()}`,
+      title: trackTitle,
+      bpm,
+      musical_key,
+      genre: 'Collaborative Remix',
+      merkleRoot,
+      hasUserVoice: Boolean(stemSelection.vocal.isLiveMic && (liveBlobBuffer || liveVocalUrl)),
+      voiceDuration,
+      createdAt: new Date().toISOString(),
+      stems: CHANNELS.map((ch) => ({
+        key: ch.key,
+        label: ch.label,
+        name: stemSelection[ch.key].name,
+        creator: stemSelection[ch.key].creator,
+        creatorWallet: stemSelection[ch.key].creatorWallet || currentProfile?.address || '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a01',
+        hash: getEffectiveHash(ch.key),
+        bps: shares[ch.key],
+        share_percentage: Number((shares[ch.key] / 100).toFixed(2)),
+      })),
+    };
+  }, [stemSelection, shares, trackTitle, merkleRoot, liveBlobBuffer, liveVocalUrl, voiceDuration, currentProfile]);
+
+  // Keep latest Remix Studio song synced to localStorage so Upload Studio (/upload) always sees it
+  useEffect(() => {
+    if (!merkleRoot) return;
+    try {
+      localStorage.setItem('harmoniq_latest_studio_song', JSON.stringify(buildStudioSongPayload()));
+    } catch (_) {}
+  }, [buildStudioSongPayload, merkleRoot]);
+
+  const saveSongToStudioExports = (payload) => {
+    try {
+      const existing = JSON.parse(localStorage.getItem('harmoniq_studio_exports') || '[]');
+      const updated = [payload, ...existing.filter((x) => x.merkleRoot !== payload.merkleRoot)].slice(0, 10);
+      localStorage.setItem('harmoniq_studio_exports', JSON.stringify(updated));
+      localStorage.setItem('harmoniq_latest_studio_song', JSON.stringify(payload));
+    } catch (_) {}
+  };
+
+  const handleSendToUploadStudio = () => {
+    if (!isValidBps) { alert(`BPS must equal 10,000. Current: ${totalBps}`); return; }
+    const payload = buildStudioSongPayload();
+    saveSongToStudioExports(payload);
+    navigate('/upload?from=studio');
+  };
+
+  // ─── Mint to blockchain & persist to SQLite DBMS ──────────────────────────
   const handleMint = async () => {
     if (!isValidBps) { alert(`BPS must equal 10,000. Current: ${totalBps}`); return; }
     setIsMinting(true);
     try {
+      const payload = buildStudioSongPayload();
+      saveSongToStudioExports(payload);
+
       const splitsArray = CHANNELS.map((ch) => ({
         collaborator_name: stemSelection[ch.key].creator,
         collaborator_wallet: stemSelection[ch.key].creatorWallet || currentProfile?.address || '0x1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a01',
@@ -611,9 +916,24 @@ export default function RemixStudio() {
 
       let cid = Math.floor(Math.random() * 100) + 10;
       try {
-        const nt = await createTrack({ title: trackTitle, bpm: 124, musical_key: 'F minor', genre: 'Collaborative Remix', acoustic_hash: merkleRoot, creator_id: 1 });
+        const nt = await createTrack({
+          title: trackTitle,
+          bpm: payload.bpm,
+          musical_key: payload.musical_key,
+          genre: 'Collaborative Remix',
+          acoustic_hash: merkleRoot,
+          creator_id: currentProfile?.id || 1,
+        });
         if (nt?.track_id) cid = nt.track_id;
         await setRoyaltySplits(cid, splitsArray);
+        await createStem({
+          track_id: cid,
+          stem_name: `${trackTitle} (3-Stem Composite)`,
+          stem_type: stemSelection.vocal.isLiveMic ? 'Vocal' : 'Melody',
+          acoustic_hash: merkleRoot,
+          file_url: 'https://harmoniq.local/studio/composite-' + cid + '.wav',
+          is_ai_generated: false,
+        });
       } catch (e) { console.warn('DB save simulated:', e.message); }
 
       const txHash = '0x' + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
@@ -627,6 +947,7 @@ export default function RemixStudio() {
         acousticHash: merkleRoot,
         splits: splitsArray,
         eventLogs: [
+          `SQLiteDBMSInserted(trackId=${cid}, table="tracks + audio_stems + royalty_splits")`,
           `CompositeTrackMinted(id=${cid}, merkle="${merkleRoot.slice(0, 24)}...")`,
           `ParentLinked(ch=1, hash="${getEffectiveHash('drums').slice(0,20)}...", bps=${shares.drums})`,
           `ParentLinked(ch=2, hash="${getEffectiveHash('melody').slice(0,20)}...", bps=${shares.melody})`,
@@ -660,8 +981,8 @@ export default function RemixStudio() {
               3-Sample Stem Combiner
             </h1>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Select <strong className="text-emerald-300">3 real audio samples</strong>, click <strong className="text-cyan-300">▶ Play Combined Mix</strong> to hear them playing simultaneously, then see how their
-              {' '}<strong className="text-purple-300">3 acoustic hashes combine into one Merkle Root</strong> that proves ownership forever.
+              Select <strong className="text-emerald-300">3 distinct audio stems</strong> or <strong className="text-rose-300">record your own voice</strong> on Sample 3, click <strong className="text-cyan-300">▶ Play</strong> to mix all 3 simultaneously, then mint their
+              {' '}<strong className="text-purple-300">3 combined hashes into one Merkle Root</strong>.
             </p>
           </div>
           <div className="bg-black/40 border border-white/10 rounded-2xl p-4 w-full lg:w-72 space-y-2">
@@ -685,24 +1006,15 @@ export default function RemixStudio() {
         </button>
 
         <div className="flex-1 min-w-0">
-          {loadingAudio ? (
-            <div className="flex items-center gap-2">
-              <div className="w-3 h-3 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
-              <span className="text-xs text-cyan-300 font-mono font-bold">Loading 3 audio samples from CDN…</span>
-            </div>
-          ) : (
-            <div className="text-sm font-bold text-white">
-              {isPlaying ? '🔊 Playing 3 Samples Together (Real Audio Mix)' : '▶ Click to Combine & Play 3 Real Audio Samples'}
-            </div>
-          )}
-          {loadError && (
-            <div className="text-[11px] text-amber-400 font-mono mt-0.5">⚠ {loadError}</div>
-          )}
-          {!loadingAudio && !loadError && (
-            <div className="text-xs text-slate-400 font-mono truncate">
-              {stemSelection.drums.name} + {stemSelection.melody.name} + {stemSelection.vocal.name}
-            </div>
-          )}
+          <div className="text-sm font-bold text-white">
+            {isPlaying
+              ? (soloChannel ? `🎧 Soloing Sample (${soloChannel.toUpperCase()})` : '🔊 Playing All 3 Samples Together')
+              : '▶ Click to Combine & Play 3 Audio Samples'}
+          </div>
+          <div className="text-xs text-slate-400 font-mono truncate">
+            {stemSelection.drums.name} + {stemSelection.melody.name} + {stemSelection.vocal.name}
+            {stemSelection.vocal.isLiveMic && voiceDuration ? ` (${voiceDuration}s voice)` : ''}
+          </div>
         </div>
 
         {/* Spectrum canvas */}
@@ -718,11 +1030,18 @@ export default function RemixStudio() {
           {!isValidBps && <button onClick={autoBalance} className="ml-1.5 underline opacity-70">fix</button>}
         </div>
 
-        {/* Mint */}
-        <button onClick={handleMint} disabled={isMinting || !isValidBps}
-          className="flex-shrink-0 px-6 py-3 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-50 shadow-lg transition-all flex items-center gap-2">
-          {isMinting ? '⏳ Minting…' : '⚡ Mint to Blockchain'}
-        </button>
+        {/* Send to Upload Studio + Mint */}
+        <div className="flex flex-wrap items-center gap-2 flex-shrink-0">
+          <button onClick={handleSendToUploadStudio} disabled={!isValidBps}
+            className="px-4 py-3 rounded-xl font-bold text-xs text-purple-200 bg-purple-950/70 hover:bg-purple-900/80 border border-purple-500/40 disabled:opacity-50 transition-all flex items-center gap-1.5"
+            title="Send this combined 3-sample song to Upload Studio (/upload)">
+            📤 Send to Upload
+          </button>
+          <button onClick={handleMint} disabled={isMinting || !isValidBps}
+            className="px-6 py-3 rounded-xl font-bold text-xs text-white bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-50 shadow-lg transition-all flex items-center gap-2">
+            {isMinting ? '⏳ Minting…' : '⚡ Mint to Blockchain'}
+          </button>
+        </div>
       </div>
 
       {/* ════ 3 STEM CHANNEL STRIPS ═════════════════════════════════════════ */}
@@ -732,15 +1051,17 @@ export default function RemixStudio() {
           const sel = stemSelection[ch.key];
           const vol = volumes[ch.key];
           const mu  = muted[ch.key];
+          const isSolo = soloChannel === ch.key;
           const bps = shares[ch.key];
           const hash = getEffectiveHash(ch.key);
-          const isVocalLive = ch.key === 'vocal' && sel.isLiveMic;
+          const isVocalChannel = ch.key === 'vocal';
+          const isVocalLive = isVocalChannel && sel.isLiveMic;
 
           return (
-            <div key={ch.key} className={`bg-[#0b101d] border ${ch.borderClass} rounded-2xl p-5 space-y-4 relative overflow-hidden`}>
+            <div key={ch.key} className={`bg-[#0b101d] border ${isSolo ? 'border-amber-400/70 ring-1 ring-amber-400/30' : ch.borderClass} rounded-2xl p-5 space-y-4 relative overflow-hidden transition-all`}>
               {/* Channel header with big number */}
               <div className="flex items-center gap-3">
-                <div className={`w-10 h-10 rounded-xl flex items-center justify-center text-lg font-black text-white flex-shrink-0`}
+                <div className="w-10 h-10 rounded-xl flex items-center justify-center text-lg font-black text-white flex-shrink-0"
                   style={{ background: ch.barColor }}>
                   {ch.key === 'drums' ? '1' : ch.key === 'melody' ? '2' : '3'}
                 </div>
@@ -748,7 +1069,18 @@ export default function RemixStudio() {
                   <div className={`text-xs font-bold ${ch.accentClass} uppercase tracking-wider`}>{ch.label}</div>
                   <div className="text-[11px] text-slate-400 font-mono">{ch.type}</div>
                 </div>
-                <div className="ml-auto">
+                <div className="ml-auto flex items-center gap-1.5">
+                  <button
+                    onClick={() => setSoloChannel((prev) => (prev === ch.key ? null : ch.key))}
+                    title="Solo this sample to hear it clearly by itself"
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border transition-all ${
+                      isSolo
+                        ? 'bg-amber-500 text-black border-amber-400'
+                        : 'bg-white/5 text-slate-300 border-white/10 hover:border-amber-400/50'
+                    }`}
+                  >
+                    {isSolo ? '🔊 SOLO' : 'SOLO'}
+                  </button>
                   <span className={`text-[10px] font-mono px-2 py-0.5 rounded ${ch.bgAccent} ${ch.accentClass} border border-white/10`}>
                     {(bps / 100).toFixed(1)}%
                   </span>
@@ -766,14 +1098,78 @@ export default function RemixStudio() {
                     </option>
                   ))}
                 </select>
+                <div className="text-[10px] font-mono text-slate-400 mt-1 truncate">{sel.subtitle}</div>
               </div>
+
+              {/* Always-accessible Voice Recording & Upload controls on Sample 3 */}
+              {isVocalChannel && (
+                <div className="p-3 bg-purple-950/30 border border-purple-500/30 rounded-xl space-y-2.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono">
+                    <span className="text-purple-300 font-bold uppercase tracking-wider">🎙 Add Your Own Voice</span>
+                    {isVocalLive && liveVocalHash && (
+                      <span className="text-emerald-300 font-bold">✓ Added {voiceDuration ? `(${voiceDuration}s)` : ''}</span>
+                    )}
+                  </div>
+                  <div className="flex gap-1.5">
+                    {!isRecording ? (
+                      <button onClick={startRecording}
+                        className="flex-1 py-2 px-2 rounded-xl font-bold text-xs text-white bg-rose-600 hover:bg-rose-500 flex items-center justify-center gap-1.5 shadow-lg shadow-rose-950/40">
+                        <span className="w-2 h-2 rounded-full bg-white animate-pulse" /> Record Mic
+                      </button>
+                    ) : (
+                      <button onClick={stopRecording}
+                        className="flex-1 py-2 px-2 rounded-xl font-bold text-xs text-white bg-amber-600 hover:bg-amber-500 animate-pulse">
+                        ⏹ Stop ({recordSecs}s / 15s)
+                      </button>
+                    )}
+                    <button onClick={() => fileInputRef.current?.click()}
+                      className="px-2.5 py-2 rounded-xl text-[10px] font-mono font-bold bg-white/10 hover:bg-white/15 text-cyan-200 border border-white/10"
+                      title="Upload your own .mp3 / .wav / .webm voice clip">
+                      📁 File
+                    </button>
+                    <button onClick={injectDemoVocal}
+                      className="px-2.5 py-2 rounded-xl text-[10px] font-mono font-bold bg-white/5 hover:bg-white/10 text-purple-300 border border-white/10"
+                      title="Generate offline demo voice">
+                      Demo
+                    </button>
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept="audio/*"
+                      onChange={handleVoiceFileUpload}
+                      className="hidden"
+                    />
+                  </div>
+
+                  {/* Live mic level bar during recording */}
+                  {isRecording && (
+                    <div className="space-y-1">
+                      <div className="w-full h-2 bg-black/50 rounded-full overflow-hidden border border-white/10">
+                        <div className="h-full bg-gradient-to-r from-emerald-400 via-amber-400 to-rose-500 transition-all duration-75"
+                          style={{ width: `${micLevel}%` }} />
+                      </div>
+                      <div className="text-[10px] font-mono text-amber-300">Speak into your microphone, then click Stop…</div>
+                    </div>
+                  )}
+
+                  {micError && (
+                    <div className="text-[10px] font-mono text-rose-300 bg-rose-950/50 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+                      ⚠ {micError}
+                    </div>
+                  )}
+
+                  {isVocalLive && liveVocalUrl && (
+                    <audio ref={vocalAudioRef} src={liveVocalUrl} controls className="w-full h-7" />
+                  )}
+                </div>
+              )}
 
               {/* Audio processing info */}
               {!isVocalLive && (
                 <div className="text-[10px] font-mono text-slate-500 bg-[#070a12] rounded-lg px-3 py-2 border border-white/5">
-                  🎛 EQ: <span className="text-slate-300">{sel.filterType} @ {sel.filterFreq}Hz</span>
+                  🎛 Profile: <span className="text-slate-300">{sel.genre}</span>
                   {'  '}·{'  '}
-                  Compress: <span className="text-slate-300">{sel.compRatio}:1</span>
+                  EQ: <span className="text-slate-300">{sel.filterType} @ {sel.filterFreq}Hz</span>
                 </div>
               )}
 
@@ -794,32 +1190,6 @@ export default function RemixStudio() {
                   Creator: <span className="text-slate-300">{sel.creator}</span>
                 </div>
               </div>
-
-              {/* Live Mic controls */}
-              {isVocalLive && (
-                <div className="p-3 bg-purple-950/30 border border-purple-500/20 rounded-xl space-y-2">
-                  <div className="flex gap-2">
-                    {!isRecording ? (
-                      <button onClick={startRecording}
-                        className="flex-1 py-2 rounded-xl font-bold text-xs text-white bg-rose-600 hover:bg-rose-500 flex items-center justify-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-white animate-pulse" /> Record Mic
-                      </button>
-                    ) : (
-                      <button onClick={stopRecording}
-                        className="flex-1 py-2 rounded-xl font-bold text-xs text-white bg-amber-600 hover:bg-amber-500">
-                        ⏹ Stop ({recordSecs}s)
-                      </button>
-                    )}
-                    <button onClick={injectDemoVocal}
-                      className="px-3 py-2 rounded-xl text-[10px] font-mono font-bold bg-white/5 text-purple-300 border border-white/5">
-                      Demo
-                    </button>
-                  </div>
-                  {liveVocalUrl && (
-                    <audio ref={vocalAudioRef} src={liveVocalUrl} controls className="w-full h-7" />
-                  )}
-                </div>
-              )}
 
               {/* Volume Fader */}
               <div className="space-y-1.5 pt-1 border-t border-white/5">

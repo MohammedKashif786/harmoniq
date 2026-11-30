@@ -10,6 +10,8 @@ import stemsRouter from './routes/stems.js';
 import licensesRouter from './routes/licenses.js';
 import royaltiesRouter from './routes/royalties.js';
 import reviewsRouter from './routes/reviews.js';
+import { localDb } from './lib/localDb.js';
+import { isSupabaseConfigured } from './lib/supabase.js';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -597,7 +599,7 @@ app.get(['/', '/docs', '/api/docs'], (req, res) => {
 </html>`);
 });
 
-// Health check
+// Health & DBMS status
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
@@ -610,8 +612,16 @@ app.get('/api/health', (req, res) => {
         { name: 'Mohammed Kashif Ashfiyaan', usn: '1RV24IS074' },
       ],
     },
+    dbms: isSupabaseConfigured ? { engine: 'Supabase PostgreSQL' } : localDb.getSummary(),
     blockchain_rpc: process.env.RPC_URL || 'http://127.0.0.1:8545',
     timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/db/status', (req, res) => {
+  res.json({
+    mode: isSupabaseConfigured ? 'Supabase PostgreSQL (Cloud)' : 'SQLite Relational DBMS (Local Persistent)',
+    ...localDb.getSummary(),
   });
 });
 

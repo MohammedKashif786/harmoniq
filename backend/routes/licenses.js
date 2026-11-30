@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { supabase, supabaseAdmin } from '../lib/supabase.js';
 import { verifyTxOnChain } from '../lib/blockchain.js';
-import { demoLicenses, demoStems } from '../lib/demoData.js';
+import { localDb } from '../lib/localDb.js';
 
 const router = Router();
 
@@ -24,8 +24,7 @@ router.get('/', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn('[Licenses] Supabase unavailable, serving demo licenses:', err.message);
-    res.json(demoLicenses);
+    res.json(localDb.getLicenses());
   }
 });
 
@@ -37,7 +36,6 @@ router.post('/', async (req, res, next) => {
     return res.status(400).json({ error: 'Missing required license fields (stem_id, buyer_id, license_type, price_eth)' });
   }
 
-  // Verify on-chain transaction if tx_hash provided
   if (tx_hash && process.env.RPC_URL) {
     try {
       const txVerification = await verifyTxOnChain(tx_hash);
@@ -45,7 +43,7 @@ router.post('/', async (req, res, next) => {
         return res.status(400).json({ error: 'On-chain transaction failed' });
       }
     } catch (chainErr) {
-      console.warn('Could not verify on-chain tx, proceeding with DB insert:', chainErr.message);
+      // proceed with DB insert
     }
   }
 
@@ -68,22 +66,7 @@ router.post('/', async (req, res, next) => {
     if (error) throw error;
     res.status(201).json(data);
   } catch (err) {
-    console.warn('[Licenses] Supabase unavailable, returning simulated license purchase:', err.message);
-    const newLicense = {
-      license_id: demoLicenses.length + 1,
-      stem_id: Number(stem_id),
-      buyer_id: Number(buyer_id),
-      license_type,
-      price_eth: Number(price_eth),
-      tx_hash: tx_hash || '0x' + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(''),
-      purchased_at: new Date().toISOString(),
-      audio_stems: {
-        stem_name: demoStems.find(s => s.stem_id === Number(stem_id))?.stem_name || 'Stem',
-        stem_type: 'Audio',
-      },
-    };
-    demoLicenses.push(newLicense);
-    res.status(201).json(newLicense);
+    res.status(201).json(localDb.createLicense({ stem_id, buyer_id, license_type, price_eth, tx_hash, expires_at }));
   }
 });
 
@@ -99,9 +82,7 @@ router.get('/stem/:stem_id', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn(`[Licenses] Supabase unavailable, serving demo licenses for stem ${stem_id}:`, err.message);
-    const licenses = demoLicenses.filter(l => String(l.stem_id) === String(stem_id));
-    res.json(licenses);
+    res.json(localDb.getStemLicenses(stem_id));
   }
 });
 
@@ -117,9 +98,7 @@ router.get('/buyer/:buyer_id', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn(`[Licenses] Supabase unavailable, serving demo licenses for buyer ${buyer_id}:`, err.message);
-    const licenses = demoLicenses.filter(l => String(l.buyer_id) === String(buyer_id));
-    res.json(licenses);
+    res.json(localDb.getBuyerLicenses(buyer_id));
   }
 });
 

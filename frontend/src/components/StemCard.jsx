@@ -1,5 +1,6 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { getPlayableStemUrl, registerPlayingAudio } from '../utils/stemAudioEngine.js';
 
 const STEM_THEMES = {
   Vocal: {
@@ -53,9 +54,7 @@ export default function StemCard({ stem }) {
     stem.producer_name ||
     'Harmoniq Artist';
 
-  const audioUrl =
-    stem.file_url ||
-    'https://cdn.pixabay.com/download/audio/2022/03/15/audio_c8c8a73467.mp3?filename=melody-loop-110bpm-11234.mp3';
+  const audioUrl = useMemo(() => getPlayableStemUrl(stem), [stem]);
 
   const togglePlay = (e) => {
     e.stopPropagation();
@@ -64,6 +63,8 @@ export default function StemCard({ stem }) {
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
+      registerPlayingAudio(audioRef.current);
+      audioRef.current.volume = 0.85;
       audioRef.current.play().catch(() => {});
       setIsPlaying(true);
     }
@@ -82,6 +83,8 @@ export default function StemCard({ stem }) {
       <audio
         ref={audioRef}
         src={audioUrl}
+        loop
+        preload="auto"
         onEnded={() => setIsPlaying(false)}
         onPause={() => setIsPlaying(false)}
         onPlay={() => setIsPlaying(true)}

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { supabase, supabaseAdmin } from '../lib/supabase.js';
 import { validateWalletField } from '../middleware/validateWallet.js';
-import { demoProducers, demoTracks } from '../lib/demoData.js';
+import { localDb } from '../lib/localDb.js';
 
 const router = Router();
 
@@ -16,8 +16,7 @@ router.get('/', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn('[Producers] Supabase unavailable, serving demo producers:', err.message);
-    res.json(demoProducers);
+    res.json(localDb.getProducers());
   }
 });
 
@@ -34,17 +33,7 @@ router.post('/', validateWalletField('wallet_address'), async (req, res, next) =
     if (error) throw error;
     res.status(201).json(data);
   } catch (err) {
-    console.warn('[Producers] Supabase unavailable, returning simulated created producer:', err.message);
-    const newProducer = {
-      producer_id: demoProducers.length + 1,
-      username: username || 'new_producer',
-      wallet_address,
-      email: email || `${username}@example.com`,
-      reputation_score: 5.0,
-      created_at: new Date().toISOString(),
-    };
-    demoProducers.push(newProducer);
-    res.status(201).json(newProducer);
+    res.status(201).json(localDb.createProducer({ username, wallet_address, email }));
   }
 });
 
@@ -69,10 +58,7 @@ router.get('/:id', async (req, res, next) => {
 
     res.json({ ...producer, tracks });
   } catch (err) {
-    console.warn(`[Producers] Supabase unavailable, serving demo producer for id ${id}:`, err.message);
-    const producer = demoProducers.find(p => String(p.producer_id) === String(id)) || demoProducers[0];
-    const tracks = demoTracks.filter(t => String(t.creator_id) === String(id));
-    res.json({ ...producer, tracks });
+    res.json(localDb.getProducerById(id));
   }
 });
 
@@ -89,9 +75,7 @@ router.get('/:id/reputation', async (req, res, next) => {
     if (error) throw error;
     res.json({ reputation_score: data.reputation_score });
   } catch (err) {
-    console.warn(`[Producers] Supabase unavailable, serving demo reputation for id ${id}:`, err.message);
-    const producer = demoProducers.find(p => String(p.producer_id) === String(id)) || demoProducers[0];
-    res.json({ reputation_score: producer.reputation_score });
+    res.json({ reputation_score: localDb.getProducerReputation(id) });
   }
 });
 

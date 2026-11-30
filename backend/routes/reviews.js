@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { supabase, supabaseAdmin } from '../lib/supabase.js';
-import { demoReviews, demoProducers } from '../lib/demoData.js';
+import { localDb } from '../lib/localDb.js';
 
 const router = Router();
 
@@ -15,9 +15,7 @@ router.get('/leaderboard', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn('[Reviews] Supabase unavailable, serving demo leaderboard:', err.message);
-    const sorted = [...demoProducers].sort((a, b) => (b.reputation_score || 0) - (a.reputation_score || 0));
-    res.json(sorted);
+    res.json(localDb.getProducers());
   }
 });
 
@@ -34,9 +32,7 @@ router.get('/stem/:stem_id', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn(`[Reviews] Supabase unavailable, serving demo reviews for stem ${stem_id}:`, err.message);
-    const reviews = demoReviews.filter(r => String(r.stem_id) === String(stem_id));
-    res.json(reviews.length ? reviews : demoReviews);
+    res.json(localDb.getStemReviews(stem_id));
   }
 });
 
@@ -70,18 +66,7 @@ router.post('/', async (req, res, next) => {
     if (error) throw error;
     res.status(201).json(data);
   } catch (err) {
-    console.warn('[Reviews] Supabase unavailable, returning simulated review:', err.message);
-    const newRev = {
-      review_id: demoReviews.length + 1,
-      stem_id: Number(stem_id),
-      reviewer_id: Number(reviewer_id),
-      rating: numRating,
-      comment_text: comment_text || '',
-      created_at: new Date().toISOString(),
-      producers: { username: 'current_user' },
-    };
-    demoReviews.push(newRev);
-    res.status(201).json(newRev);
+    res.status(201).json(localDb.createReview({ stem_id, reviewer_id, rating: numRating, comment_text }));
   }
 });
 

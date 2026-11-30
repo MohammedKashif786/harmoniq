@@ -1,4 +1,5 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
+import { getPlayableStemUrl, registerPlayingAudio } from '../utils/stemAudioEngine.js';
 
 export default function StemPlayer({ fileUrl, stemName, stemType = 'Audio' }) {
   const [isPlaying, setIsPlaying] = useState(false);
@@ -7,6 +8,11 @@ export default function StemPlayer({ fileUrl, stemName, stemType = 'Audio' }) {
   const [volume, setVolume] = useState(0.85);
   const [isLooping, setIsLooping] = useState(true);
   const audioRef = useRef(null);
+
+  const playableUrl = useMemo(
+    () => getPlayableStemUrl({ file_url: fileUrl, stem_name: stemName, stem_type: stemType }),
+    [fileUrl, stemName, stemType]
+  );
 
   useEffect(() => {
     if (audioRef.current) {
@@ -21,6 +27,7 @@ export default function StemPlayer({ fileUrl, stemName, stemType = 'Audio' }) {
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
+      registerPlayingAudio(audioRef.current);
       audioRef.current.play().catch(() => {});
       setIsPlaying(true);
     }
@@ -60,7 +67,8 @@ export default function StemPlayer({ fileUrl, stemName, stemType = 'Audio' }) {
 
       <audio
         ref={audioRef}
-        src={fileUrl}
+        src={playableUrl}
+        preload="auto"
         onTimeUpdate={handleTimeUpdate}
         onLoadedMetadata={handleLoadedMetadata}
         onEnded={() => {

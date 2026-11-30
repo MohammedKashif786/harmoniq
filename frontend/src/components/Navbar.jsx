@@ -10,7 +10,6 @@ export default function Navbar() {
     { to: '/studio', label: '⚡ Remix Studio', highlight: true },
     { to: '/upload', label: 'Upload Studio' },
     { to: '/dashboard', label: 'Dashboard' },
-    { to: '/leaderboard', label: 'Leaderboard' },
   ];
 
   const isActive = (path) => {

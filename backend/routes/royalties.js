@@ -1,7 +1,8 @@
 import { Router } from 'express';
+import { ethers } from 'ethers';
 import { supabase, supabaseAdmin } from '../lib/supabase.js';
 import { getRoyaltySplitterContract, getPlatformWallet } from '../lib/blockchain.js';
-import { demoRoyaltySplits } from '../lib/demoData.js';
+import { localDb } from '../lib/localDb.js';
 
 const router = Router();
 
@@ -17,9 +18,7 @@ router.get('/track/:track_id', async (req, res, next) => {
     if (error) throw error;
     res.json(data);
   } catch (err) {
-    console.warn(`[Royalties] Supabase unavailable, serving demo splits for track ${track_id}:`, err.message);
-    const splits = demoRoyaltySplits.filter(s => String(s.track_id) === String(track_id));
-    res.json(splits.length ? splits : demoRoyaltySplits.slice(0, 2));
+    res.json(localDb.getRoyaltySplits(track_id));
   }
 });
 
@@ -34,7 +33,7 @@ router.post('/track/:track_id', async (req, res, next) => {
 
   // Validate percentage total is exactly 100
   const total = splits.reduce((acc, curr) => acc + Number(curr.share_percentage || 0), 0);
-  if (Math.abs(total - 100) > 0.01) {
+  if (Math.abs(total - 100) > 0.05) {
     return res.status(400).json({ error: `Total share percentage must equal 100%, got ${total}%` });
   }
 
@@ -44,13 +43,12 @@ router.post('/track/:track_id', async (req, res, next) => {
       const wallet = getPlatformWallet();
       const contract = getRoyaltySplitterContract(wallet);
       const wallets = splits.map(s => s.collaborator_wallet);
-      const sharesBPS = splits.map(s => Math.round(Number(s.share_percentage) * 100)); // 1% = 100 BPS
+      const sharesBPS = splits.map(s => Math.round(Number(s.share_percentage) * 100));
 
       const tx = await contract.setCollaborators(track_id, wallets, sharesBPS);
       const receipt = await tx.wait();
       onChainTx = receipt.hash;
     } catch (chainErr) {
-      console.warn('On-chain collaborator sync simulated/skipped:', chainErr.message);
       onChainTx = '0x' + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
     }
   }
@@ -80,16 +78,10 @@ router.post('/track/:track_id', async (req, res, next) => {
       on_chain_tx: onChainTx,
     });
   } catch (err) {
-    console.warn('[Royalties] Supabase unavailable, returning simulated updated splits:', err.message);
-    const simulatedSplits = splits.map((s, idx) => ({
-      split_id: 100 + idx,
-      track_id: Number(track_id),
-      collaborator_wallet: s.collaborator_wallet,
-      share_percentage: Number(s.share_percentage),
-    }));
+    const savedSplits = localDb.setRoyaltySplits(track_id, splits);
     res.status(200).json({
-      message: 'Royalty splits updated (Demo/Simulation mode)',
-      splits: simulatedSplits,
+      message: 'Royalty splits saved to SQLite DBMS',
+      splits: savedSplits,
       on_chain_tx: onChainTx || '0x' + Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join(''),
     });
   }
