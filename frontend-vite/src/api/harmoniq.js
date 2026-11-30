@@ -1,7 +1,8 @@
 import axios from 'axios'
 
+const isLocalHost = typeof window !== 'undefined' && window.location.hostname === 'localhost'
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:3001',
+  baseURL: import.meta.env.VITE_API_URL || (isLocalHost ? 'http://localhost:3001' : ''),
 })
 
 export const fetchStems = (filters = {}) =>

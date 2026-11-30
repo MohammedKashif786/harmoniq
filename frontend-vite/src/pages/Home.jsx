@@ -85,7 +85,7 @@ export default function Home() {
             </Link>
 
             <a
-              href={import.meta.env.VITE_API_URL || 'http://localhost:3001/'}
+              href={import.meta.env.VITE_API_URL || (typeof window !== 'undefined' && window.location.hostname === 'localhost' ? 'http://localhost:3001/' : '/api/docs')}
               target="_blank"
               rel="noopener noreferrer"
               className="px-5 py-3.5 rounded-xl font-mono text-xs font-semibold text-cyan-300 hover:text-white bg-cyan-950/30 border border-cyan-800/40 hover:bg-cyan-900/40 transition-all flex items-center gap-1.5"

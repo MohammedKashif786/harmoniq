@@ -647,9 +647,11 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Internal Server Error', message: err.message });
 });
 
-app.listen(PORT, () => {
-  console.log(`Harmoniq backend running on port ${PORT}`);
-  console.log(`API Explorer and Documentation live at: http://localhost:${PORT}/`);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Harmoniq backend running on port ${PORT}`);
+    console.log(`API Explorer and Documentation live at: http://localhost:${PORT}/`);
+  });
+}
 
 export default app;
